@@ -31,7 +31,7 @@ R --version
 #    ./configure --disable-shared --enable-static
 #    make --silent -j2
 #    cd ..
-fi
+#fi
 #cd srmio
 #sudo make install
 #cd ..
