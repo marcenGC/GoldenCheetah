@@ -66,6 +66,7 @@ fi
 # Generate AppImage
 wget --no-verbose "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
 chmod a+x appimagetool-x86_64.AppImage
+chmod -R a+rX appdir
 ./appimagetool-x86_64.AppImage appdir
 
 ### Cleanup
