@@ -6,7 +6,7 @@ sudo apt-get install -qq flex libpulse-dev
 sudo apt-get install -qq libglu1-mesa-dev libxcb-cursor-dev
 sudo apt-get install -qq libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 sudo apt-get install -qq libsamplerate0-dev
-#sudo apt-get install -qq libical-dev
+sudo apt-get install -qq libical-dev
 
 # R 4.0
 sudo apt-key adv --keyserver keyserver.ubuntu.com --recv-keys E298A3A825C0D65DFD57CBB651716619E084DAB9
