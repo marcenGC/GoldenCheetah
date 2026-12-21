@@ -33,6 +33,8 @@
 
 #include "gsl/gsl_fit.h"
 #include <limits>
+#include <cmath>
+#include <QTimer>
 
 // used to format dates/times on axes
 QString GenericPlot::gl_dateformat = QString("dd MMM yy");
@@ -903,6 +905,75 @@ GenericPlot::addCurve(QString name, QVector<double> xseries, QVector<double> yse
     return true;
 }
 
+// Keep the original data limits so repeated resizes cannot accumulate padding.
+static void padScatterAxis(QChart *chart, QAbstractAxis *axis, GenericAxisInfo *info)
+{
+    const bool dates = axis->type() == QAbstractAxis::AxisTypeDateTime;
+    const bool logScale = axis->type() == QAbstractAxis::AxisTypeLogValue;
+    if (logScale && info->min() <= 0) return;
+
+    const double low = logScale ? std::log(info->min()) : info->min();
+    const double high = logScale ? std::log(info->max()) : info->max();
+    const double unit = info->type == GenericAxisInfo::DATERANGE ? 86400000.0 : 1000.0;
+
+    // Wait for layout and coalesce changes. Removing the axis cancels pending work.
+    QTimer *timer = new QTimer(axis);
+    timer->setSingleShot(true);
+    auto schedule = [timer]() {
+        if (!timer->isActive()) timer->start();
+    };
+    QObject::connect(chart, &QChart::plotAreaChanged, timer, schedule);
+    for (QAbstractSeries *series : info->series)
+        QObject::connect(series, &QAbstractSeries::visibleChanged, timer, schedule);
+
+    QObject::connect(timer, &QTimer::timeout, axis,
+                     [=, lastSize = QSizeF(), lastDiameter = 0.0, lastLength = 0.0, passes = 0]() mutable {
+        double diameter = 0;
+        for (QAbstractSeries *series : chart->series()) {
+            auto *points = qobject_cast<QScatterSeries *>(series);
+            if (points && points->isVisible() && points->count() && points->attachedAxes().contains(axis))
+                diameter = qMax(diameter, double(points->markerSize()));
+        }
+        if (diameter <= 0) return;
+
+        const QRectF area = chart->plotArea();
+        const double length = axis->orientation() == Qt::Horizontal ? area.width() : area.height();
+        if (length <= 1) return;
+
+        // A new range can change the width of the tick labels. If the layout
+        // oscillates after three passes, settle on the smaller plot area.
+        if (chart->size() != lastSize || diameter != lastDiameter) {
+            passes = 0;
+        } else if (length == lastLength || (passes >= 3 && length > lastLength)) {
+            return;
+        }
+        ++passes;
+        lastSize = chart->size();
+        lastDiameter = diameter;
+        lastLength = length;
+
+        // Reserve the marker radius plus five pixels at each end. Keep at least
+        // one pixel for the data span if the tile is too small for both margins.
+        const double inset = qMin(diameter / 2 + 5, (length - 1) / 2);
+        double pad = (high - low) * inset / (length - 2 * inset);
+        if (high == low) pad = dates ? unit : 1.0;
+
+        if (dates) {
+            pad = std::ceil(pad);
+            if (low - pad <= double(std::numeric_limits<qint64>::lowest()) ||
+                high + pad >= double(std::numeric_limits<qint64>::max())) return;
+            axis->setRange(QDateTime::fromMSecsSinceEpoch(qint64(low - pad)),
+                           QDateTime::fromMSecsSinceEpoch(qint64(high + pad)));
+        } else {
+            const double from = logScale ? std::exp(low - pad) : low - pad;
+            const double to = logScale ? std::exp(high + pad) : high + pad;
+            if (std::isfinite(from) && std::isfinite(to) && (!logScale || from > 0))
+                axis->setRange(from, to);
+        }
+    });
+    timer->start();
+}
+
 // once python script has run polish the chart, fixup axes/ranges and so on.
 void
 GenericPlot::finaliseChart()
@@ -1121,6 +1192,9 @@ GenericPlot::finaliseChart()
                     series->attachAxis(add);
                 foreach(QAbstractSeries *series, axisinfo->decorations)
                     series->attachAxis(add);
+
+                if (charttype == GC_CHART_SCATTER && !axisinfo->fixed && axisinfo->type != GenericAxisInfo::CATEGORY)
+                    padScatterAxis(qchart, add, axisinfo);
             }
         }
     }
@@ -1248,6 +1322,9 @@ GenericPlot::configureAxis(QString name, bool visible, int align, double min, do
 
     // lets update the settings then
     axis->visible = visible;
+
+    // Record explicit bounds before resolving the automatic range.
+    if (charttype == GC_CHART_SCATTER) axis->fixed = (min != -1 || max != -1);
 
     // -1 if not passed
     if (align == 0) axis->align = Qt::AlignBottom;
