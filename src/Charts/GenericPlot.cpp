@@ -914,6 +914,66 @@ GenericPlot::addCurve(QString name, QVector<double> xseries, QVector<double> yse
     return true;
 }
 
+// QDateTimeAxis always places its outer ticks at the range limits. Keep it
+// attached for selection and the legend, and label the data range separately.
+static QCategoryAxis *markerTimeLabels(QChart *chart, QAbstractAxis *axis)
+{
+    auto *labels = new QCategoryAxis();
+    chart->addAxis(labels, axis->alignment());
+    labels->hide();
+    labels->setLabelsPosition(QCategoryAxis::AxisLabelsPositionOnValue);
+    labels->setTruncateLabels(false);
+    labels->setLabelsFont(axis->labelsFont());
+    labels->setLabelsBrush(axis->labelsBrush());
+    labels->setTitleText(axis->titleText());
+    labels->setTitleFont(axis->titleFont());
+    labels->setTitleBrush(axis->titleBrush());
+    labels->setLinePen(axis->linePen());
+    labels->setLineVisible(axis->isLineVisible());
+    labels->setGridLinePen(axis->gridLinePen());
+    labels->setGridLineVisible(axis->isGridLineVisible());
+    return labels;
+}
+
+static void updateMarkerTimeLabels(QDateTimeAxis *axis, QCategoryAxis *labels,
+                                   double low, double high, double available, qint64 midnight)
+{
+    // TIME values are seconds from midnight. Keep elapsed hours unique past 24 h.
+    auto labelAt = [midnight](double value) {
+        const qint64 elapsed = (qint64(value) - midnight) / 1000;
+        const qint64 seconds = qAbs(elapsed);
+        const QString label = QString("%1:%2:%3")
+            .arg(seconds / 3600, 2, 10, QLatin1Char('0'))
+            .arg(seconds / 60 % 60, 2, 10, QLatin1Char('0'))
+            .arg(seconds % 60, 2, 10, QLatin1Char('0'));
+        return elapsed < 0 ? "-" + label : label;
+    };
+    const QFontMetrics metrics(labels->labelsFont());
+    const int spacing = 8 + (axis->orientation() == Qt::Horizontal
+        ? qMax(metrics.horizontalAdvance(labelAt(low)), metrics.horizontalAdvance(labelAt(high)))
+        : metrics.height());
+
+    // Avoid overlapping labels in small tiles and repeated seconds on short rides.
+    const double seconds = (high - low) / 1000;
+    int intervals = seconds > 0 ? axis->tickCount() - 1 : 0;
+    while (intervals > 0 && std::floor(seconds / intervals) * available < seconds * spacing)
+        --intervals;
+
+    const double from = axis->min().toMSecsSinceEpoch();
+    const double to = axis->max().toMSecsSinceEpoch();
+    labels->setRange(from, to);
+    labels->setStartValue(from);
+    if (labels->count() == intervals + 1) return;
+
+    for (const QString &label : labels->categoriesLabels())
+        labels->remove(label);
+    for (int i = 0; i <= intervals; ++i) {
+        const double fraction = intervals ? double(i) / intervals : 0.5;
+        const double value = low + std::round(seconds * fraction) * 1000;
+        labels->append(labelAt(value), value);
+    }
+}
+
 // Keep the original data limits so repeated resizes cannot accumulate padding.
 static void padMarkerAxis(QChart *chart, QAbstractAxis *axis, GenericAxisInfo *info)
 {
@@ -932,6 +992,10 @@ static void padMarkerAxis(QChart *chart, QAbstractAxis *axis, GenericAxisInfo *i
     const double low = logScale ? std::log(info->min()) : info->min();
     const double high = logScale ? std::log(info->max()) : info->max();
     const double unit = info->type == GenericAxisInfo::DATERANGE ? 86400000.0 : 1000.0;
+
+    auto *timeLabels = info->type == GenericAxisInfo::TIME ? markerTimeLabels(chart, axis) : nullptr;
+    // Use the same origin as GenericChart even if the plot is resized after midnight.
+    const qint64 midnight = timeLabels ? QDate::currentDate().startOfDay().toMSecsSinceEpoch() : 0;
 
     // Wait for layout and coalesce changes. Removing the axis cancels pending work.
     QTimer *timer = new QTimer(axis);
@@ -981,11 +1045,28 @@ static void padMarkerAxis(QChart *chart, QAbstractAxis *axis, GenericAxisInfo *i
                 high + pad >= double(std::numeric_limits<qint64>::max())) return;
             axis->setRange(QDateTime::fromMSecsSinceEpoch(qint64(low - pad)),
                            QDateTime::fromMSecsSinceEpoch(qint64(high + pad)));
+            if (timeLabels) {
+                if (diameter > 0)
+                    updateMarkerTimeLabels(static_cast<QDateTimeAxis *>(axis), timeLabels,
+                                           low, high, length - 2 * inset, midnight);
+                axis->setVisible(diameter <= 0);
+                timeLabels->setVisible(diameter > 0);
+            }
         } else {
             const double from = logScale ? std::exp(low - pad) : low - pad;
             const double to = logScale ? std::exp(high + pad) : high + pad;
-            if (std::isfinite(from) && std::isfinite(to) && (!logScale || from > 0))
-                axis->setRange(from, to);
+            if (!std::isfinite(from) || !std::isfinite(to) || (logScale && from <= 0)) return;
+
+            if (!logScale && to > from) {
+                auto *values = static_cast<QValueAxis *>(axis);
+                // Keep ticks inside the data range, even with large markers.
+                int intervals = values->tickCount() - 1;
+                while (intervals > 0 && pad * intervals >= high - low) --intervals;
+                values->setTickAnchor(intervals ? low : low + (high - low) / 2);
+                values->setTickInterval(intervals ? (high - low) / intervals : to - from);
+                values->setTickType(diameter > 0 ? QValueAxis::TicksDynamic : QValueAxis::TicksFixed);
+            }
+            axis->setRange(from, to);
         }
     });
     timer->start();
