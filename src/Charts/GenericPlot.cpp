@@ -34,6 +34,7 @@
 #include "gsl/gsl_fit.h"
 #include <limits>
 #include <cmath>
+#include <QPointer>
 #include <QTimer>
 
 // used to format dates/times on axes
@@ -287,6 +288,13 @@ GenericPlot::setSeriesVisible(QString name, bool visible)
     QAbstractSeries *series = curves.value(name, NULL);
     QAbstractSeries *dec = series ? decorations.value(series) : NULL;
 
+    // With no line, the symbols alone follow the legend toggle.
+    if (charttype == GC_CHART_LINE && dec && series->type() == QAbstractSeries::SeriesTypeLine &&
+        static_cast<QLineSeries *>(series)->pen().style() == Qt::NoPen) {
+        series = dec;
+        dec = nullptr;
+    }
+
     // does it exist and did it change?
     if (series && series->isVisible() != visible) {
 
@@ -441,6 +449,7 @@ GenericPlot::initialiseChart(QString title, int type, bool animate, int legpos, 
     if (charttype != type) {
         qchart->removeAllSeries();
         curves.clear();
+        decorations.clear();
         filenames.clear();
         barseries=NULL;
         stackbarseries=NULL;
@@ -701,8 +710,8 @@ GenericPlot::addCurve(QString name, QVector<double> xseries, QVector<double> yse
                 // chart
                 qchart->addSeries(dec);
 
-                // add to list of curves
-                decorations.insert(add,dec);
+                // A filled line is registered under its area series.
+                decorations.insert(curves.value(name), dec);
                 xaxis->decorations.append(dec);
                 yaxis->decorations.append(dec);
             }
@@ -906,8 +915,16 @@ GenericPlot::addCurve(QString name, QVector<double> xseries, QVector<double> yse
 }
 
 // Keep the original data limits so repeated resizes cannot accumulate padding.
-static void padScatterAxis(QChart *chart, QAbstractAxis *axis, GenericAxisInfo *info)
+static void padMarkerAxis(QChart *chart, QAbstractAxis *axis, GenericAxisInfo *info)
 {
+    // Markers are the main series on scatter charts and decorations on line charts.
+    QList<QPointer<QScatterSeries>> markers;
+    for (QAbstractSeries *series : info->series + info->decorations) {
+        if (auto *points = qobject_cast<QScatterSeries *>(series))
+            markers.append(points);
+    }
+    if (markers.isEmpty()) return;
+
     const bool dates = axis->type() == QAbstractAxis::AxisTypeDateTime;
     const bool logScale = axis->type() == QAbstractAxis::AxisTypeLogValue;
     if (logScale && info->min() <= 0) return;
@@ -923,18 +940,18 @@ static void padScatterAxis(QChart *chart, QAbstractAxis *axis, GenericAxisInfo *
         if (!timer->isActive()) timer->start();
     };
     QObject::connect(chart, &QChart::plotAreaChanged, timer, schedule);
-    for (QAbstractSeries *series : info->series)
+    for (QScatterSeries *series : markers)
         QObject::connect(series, &QAbstractSeries::visibleChanged, timer, schedule);
 
     QObject::connect(timer, &QTimer::timeout, axis,
                      [=, lastSize = QSizeF(), lastDiameter = 0.0, lastLength = 0.0, passes = 0]() mutable {
         double diameter = 0;
-        for (QAbstractSeries *series : chart->series()) {
-            auto *points = qobject_cast<QScatterSeries *>(series);
-            if (points && points->isVisible() && points->count() && points->attachedAxes().contains(axis))
+        for (QScatterSeries *points : markers) {
+            if (points && points->isVisible() && points->count())
                 diameter = qMax(diameter, double(points->markerSize()));
         }
-        if (diameter <= 0) return;
+        // Restore the data range once when the last marker series is hidden.
+        if (diameter <= 0 && lastDiameter <= 0) return;
 
         const QRectF area = chart->plotArea();
         const double length = axis->orientation() == Qt::Horizontal ? area.width() : area.height();
@@ -954,7 +971,7 @@ static void padScatterAxis(QChart *chart, QAbstractAxis *axis, GenericAxisInfo *
 
         // Reserve the marker radius plus five pixels at each end. Keep at least
         // one pixel for the data span if the tile is too small for both margins.
-        const double inset = qMin(diameter / 2 + 5, (length - 1) / 2);
+        const double inset = diameter > 0 ? qMin(diameter / 2 + 5, (length - 1) / 2) : 0.0;
         double pad = (high - low) * inset / (length - 2 * inset);
         if (high == low) pad = dates ? unit : 1.0;
 
@@ -1193,8 +1210,9 @@ GenericPlot::finaliseChart()
                 foreach(QAbstractSeries *series, axisinfo->decorations)
                     series->attachAxis(add);
 
-                if (charttype == GC_CHART_SCATTER && !axisinfo->fixed && axisinfo->type != GenericAxisInfo::CATEGORY)
-                    padScatterAxis(qchart, add, axisinfo);
+                if ((charttype == GC_CHART_SCATTER || charttype == GC_CHART_LINE) &&
+                    !axisinfo->fixed && axisinfo->type != GenericAxisInfo::CATEGORY)
+                    padMarkerAxis(qchart, add, axisinfo);
             }
         }
     }
@@ -1324,7 +1342,17 @@ GenericPlot::configureAxis(QString name, bool visible, int align, double min, do
     axis->visible = visible;
 
     // Record explicit bounds before resolving the automatic range.
-    if (charttype == GC_CHART_SCATTER) axis->fixed = (min != -1 || max != -1);
+    if (charttype == GC_CHART_SCATTER || charttype == GC_CHART_LINE)
+        axis->fixed = (min != -1 || max != -1);
+
+    // Include the data behind filled curves when sizing a line axis with symbols.
+    QList<QAbstractSeries *> rangeSeries = axis->series;
+    if (charttype == GC_CHART_LINE && !axis->fixed && !axis->decorations.isEmpty()) {
+        foreach (QAbstractSeries *series, axis->series) {
+            auto *area = qobject_cast<QAreaSeries *>(series);
+            if (area && area->upperSeries()) rangeSeries.append(area->upperSeries());
+        }
+    }
 
     // -1 if not passed
     if (align == 0) axis->align = Qt::AlignBottom;
@@ -1341,7 +1369,7 @@ GenericPlot::configureAxis(QString name, bool visible, int align, double min, do
         min=0;
         bool setmin=false;
         // min should be minimum value for all attached series
-        foreach(QAbstractSeries *series, axis->series) {
+        foreach(QAbstractSeries *series, rangeSeries) {
             if (series->type() == QAbstractSeries::SeriesType::SeriesTypeScatter ||
                 series->type() == QAbstractSeries::SeriesType::SeriesTypeBar ||
                 series->type() == QAbstractSeries::SeriesType::SeriesTypeLine) {
@@ -1372,7 +1400,7 @@ GenericPlot::configureAxis(QString name, bool visible, int align, double min, do
         if (charttype != GC_CHART_STACK && charttype != GC_CHART_PERCENT) { // we insist on stacked being oriented this way
 
             // min should be minimum value for all attached series
-            foreach(QAbstractSeries *series, axis->series) {
+            foreach(QAbstractSeries *series, rangeSeries) {
                 if (series->type() == QAbstractSeries::SeriesType::SeriesTypeScatter ||
                     series->type() == QAbstractSeries::SeriesType::SeriesTypeBar ||
                     series->type() == QAbstractSeries::SeriesType::SeriesTypeLine) {
